@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Yggdrasil 服务发布</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">YGGDRASIL NODE</p>
+      <h1>服务发布</h1>
+    </div>
+    <nav class="topnav">
+      <button type="button" class="nav-tab active" data-page="publish">发布</button>
+      <button type="button" class="nav-tab" data-page="settings">设置</button>
+    </nav>
+    <div class="network-state" id="network-state">
+      <span class="status-dot"></span>
+      <span id="network-status-text">正在读取节点状态</span>
+      <span class="peer-delay" id="peer-delay"></span>
+    </div>
+  </header>
+
+  <main>
+    <section class="node-band">
+      <div>
+        <p class="label">节点 IPv6</p>
+        <div class="address-row">
+          <code id="node-address">等待 Yggdrasil 建网</code>
+          <button class="icon-button" id="copy-address" title="复制地址" aria-label="复制地址">⧉</button>
+        </div>
+      </div>
+      <div class="node-summary">
+        <div><span id="running-count">0</span><small>运行中</small></div>
+        <div><span id="connection-count">0</span><small>累计连接</small></div>
+        <div><span id="traffic-count">0 B</span><small>累计流量</small></div>
+      </div>
+    </section>
+
+    <section class="workspace page-view active" id="publish-page">
+      <div class="section-heading">
+        <div>
+          <h2>发布规则</h2>
+          <p>每条规则在节点 IPv6 上监听一个 TCP 端口。</p>
+        </div>
+        <button class="primary" id="new-rule">＋ 新建规则</button>
+      </div>
+      <div class="rule-table-wrap">
+        <table>
+          <thead><tr><th>名称</th><th>Yggdrasil 入口</th><th>目标服务</th><th>状态</th><th>流量</th><th class="actions">操作</th></tr></thead>
+          <tbody id="rule-list"></tbody>
+        </table>
+        <div class="empty" id="empty-state">
+          <strong>还没有发布规则</strong>
+          <span>创建一条规则，将可达的 TCP 服务发布到 Yggdrasil。</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-band page-view" id="settings-page">
+      <div class="section-heading">
+        <div>
+          <h2>中继节点</h2>
+          <p>配置 Yggdrasil Peers，保存后尝试热加载。</p>
+        </div>
+        <button class="secondary" id="reload-peers">重新读取</button>
+      </div>
+      <form class="peer-form" id="peer-form">
+        <div class="peer-panel">
+          <div class="peer-panel-head">
+            <h3>Peer 列表</h3>
+            <span>勾选要作为 Yggdrasil Peers 的节点</span>
+          </div>
+          <div class="peer-actions">
+            <div class="feedback-stack">
+              <span class="form-feedback" id="peer-feedback"></span>
+            </div>
+            <div class="button-row">
+              <button type="button" class="secondary" id="load-public-peers">拉取列表</button>
+              <button type="button" class="secondary" id="open-peer-dialog">添加 Peer</button>
+              <button type="button" class="secondary" id="measure-peers">测速排序</button>
+              <button type="submit" class="primary">保存已选 Peer</button>
+            </div>
+          </div>
+          <div class="peer-table-wrap" id="peer-table-wrap">
+            <table>
+              <thead><tr><th>启用</th><th>来源</th><th>国家</th><th>Peer</th><th>状态</th><th>延迟</th><th>操作</th></tr></thead>
+              <tbody id="peer-candidate-body"></tbody>
+            </table>
+            <div class="empty" id="peer-empty-state">
+              <strong>还没有 Peer 候选</strong>
+              <span>添加自定义 Peer，或从 publicpeers 拉取列表。</span>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <dialog id="rule-dialog">
+    <form id="rule-form">
+      <div class="dialog-head"><div><p class="eyebrow">TCP FORWARD</p><h2 id="dialog-title">新建发布规则</h2></div><button type="button" class="icon-button" id="close-dialog" aria-label="关闭">×</button></div>
+      <input type="hidden" id="rule-id">
+      <label>名称<input id="rule-name" required maxlength="80" placeholder="例如 Home Assistant"></label>
+      <div class="field-grid">
+        <label>发布端口<input id="listen-port" required type="number" min="1" max="65535" placeholder="8123"></label>
+        <label>目标端口<input id="target-port" required type="number" min="1" max="65535" placeholder="8123"></label>
+      </div>
+      <label>目标主机<input id="target-host" required placeholder="服务名、域名或局域网 IP"></label>
+      <label class="toggle"><input id="rule-enabled" type="checkbox" checked><span>保存后立即启动</span></label>
+      <div class="form-feedback" id="form-feedback"></div>
+      <div class="dialog-actions"><button type="button" class="secondary" id="test-target">测试目标</button><button type="submit" class="primary">保存规则</button></div>
+    </form>
+  </dialog>
+  <dialog id="peer-dialog">
+    <form id="peer-add-form">
+      <div class="dialog-head"><div><p class="eyebrow">CUSTOM PEER</p><h2>添加 Peer</h2></div><button type="button" class="icon-button" id="close-peer-dialog" aria-label="关闭">×</button></div>
+      <label>Peer 地址<input id="peer-input" required spellcheck="false" placeholder="tls://example.org:12345"></label>
+      <div class="form-feedback" id="peer-add-feedback"></div>
+      <div class="dialog-actions"><button type="button" class="secondary" id="cancel-peer-add">取消</button><button type="submit" class="primary">添加</button></div>
+    </form>
+  </dialog>
+  <script src="/app.js"></script>
+</body>
+</html>

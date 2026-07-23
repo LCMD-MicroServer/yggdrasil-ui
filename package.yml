@@ -1,0 +1,20 @@
+package: cloud.lazycat.app.yggdrasil-ui
+version: 0.1.1
+name: yggdrasil-ui
+description: Publish reachable TCP services on a persistent Yggdrasil IPv6 address.
+author: Yggdrasil UI contributors
+license: MIT
+min_os_version: 1.5.2
+admin_only: true
+locales:
+  zh-CN:
+    name: yggdrasil-ui
+    description: 将可达的 TCP 服务发布到固定的 Yggdrasil IPv6 地址。
+  en-US:
+    name: yggdrasil-ui
+    description: Publish reachable TCP services on a persistent Yggdrasil IPv6 address.
+permissions:
+  required:
+    - net.internet
+    - net.lan
+    - net.admin

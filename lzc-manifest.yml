@@ -1,0 +1,19 @@
+application:
+  subdomain: yggdrasil-ui
+  routes:
+    - /=http://publisher.cloud.lazycat.app.yggdrasil-ui.lzcapp:8080/
+services:
+  publisher:
+    image: embed:publisher
+    binds:
+      - /lzcapp/var/yggdrasil-ui:/var/lib/yggdrasil-ui
+      - /lzcapp/var/yggdrasil:/var/lib/yggdrasil
+      - /lzcapp/var/yggdrasil-runtime:/run/yggdrasil
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/bin/yggdrasil-ui
+        - --healthcheck
+      interval: 30s
+      timeout: 5s
+      retries: 3

@@ -1,0 +1,16 @@
+services:
+  publisher:
+    build: .
+    ports:
+      - "8080:8080"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - publisher-data:/var/lib/yggdrasil-ui
+      - yggdrasil-data:/var/lib/yggdrasil
+
+volumes:
+  publisher-data:
+  yggdrasil-data:

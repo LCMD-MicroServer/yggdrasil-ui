@@ -1,0 +1,16 @@
+manifest: ./lzc-manifest.yml
+pkgout: ./dist-lpk
+icon: ./icon.png
+
+images:
+  publisher:
+    dockerfile: ./Dockerfile
+    context: ./
+
+compose_override:
+  services:
+    publisher:
+      devices:
+        - /dev/net/tun:/dev/net/tun
+      cap_add:
+        - NET_ADMIN
