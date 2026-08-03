@@ -44,11 +44,14 @@ type Rule struct {
 
 type RuleStatus struct {
 	Rule
-	Running     bool   `json:"running"`
-	Connections int64  `json:"connections"`
-	BytesIn     int64  `json:"bytes_in"`
-	BytesOut    int64  `json:"bytes_out"`
-	LastError   string `json:"last_error,omitempty"`
+	Running      bool       `json:"running"`
+	Active       int        `json:"active"`
+	Connections  int64      `json:"connections"`
+	BytesIn      int64      `json:"bytes_in"`
+	BytesOut     int64      `json:"bytes_out"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	LastActivity *time.Time `json:"last_activity,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
 }
 
 type PeerSettings struct {
@@ -203,23 +206,77 @@ func (s *Store) persistLocked() error {
 
 type counterWriter struct {
 	io.Writer
-	n *atomic.Int64
+	n  *atomic.Int64
+	at *atomic.Int64
 }
 
 func (w counterWriter) Write(p []byte) (int, error) {
+	if w.at != nil {
+		w.at.Store(time.Now().UnixNano())
+	}
 	n, err := w.Writer.Write(p)
 	w.n.Add(int64(n))
 	return n, err
 }
 
+type counterReader struct {
+	io.Reader
+	n *atomic.Int64
+}
+
+func (r counterReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n.Add(int64(n))
+	return n, err
+}
+
+type connRecord struct {
+	Remote    string `json:"remote"`
+	StartedAt int64  `json:"started_at"`
+	EndedAt   int64  `json:"ended_at"`
+	BytesIn   int64  `json:"bytes_in"`
+	BytesOut  int64  `json:"bytes_out"`
+}
+
+type connRing struct {
+	mu    sync.Mutex
+	items []connRecord
+	cap   int
+}
+
+func newConnRing(capacity int) *connRing { return &connRing{items: []connRecord{}, cap: capacity} }
+
+func (r *connRing) add(record connRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.items = append(r.items, record)
+	if len(r.items) > r.cap {
+		r.items = r.items[len(r.items)-r.cap:]
+	}
+}
+
+func (r *connRing) list() []connRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := append([]connRecord(nil), r.items...)
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
 type forwarder struct {
-	rule        Rule
-	listener    net.Listener
-	cancel      context.CancelFunc
-	connections atomic.Int64
-	bytesIn     atomic.Int64
-	bytesOut    atomic.Int64
-	lastError   atomic.Value
+	rule         Rule
+	listener     net.Listener
+	cancel       context.CancelFunc
+	connections  atomic.Int64
+	active       atomic.Int64
+	bytesIn      atomic.Int64
+	bytesOut     atomic.Int64
+	startedAt    time.Time
+	lastActivity atomic.Int64
+	conns        *connRing
+	lastError    atomic.Value
 }
 
 type Manager struct {
@@ -258,7 +315,7 @@ func (m *Manager) Start(rule Rule) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	f := &forwarder{rule: rule, listener: listener, cancel: cancel}
+	f := &forwarder{rule: rule, listener: listener, cancel: cancel, startedAt: time.Now().UTC(), conns: newConnRing(50)}
 	f.lastError.Store("")
 	m.forwarders[rule.ID] = f
 	go m.serve(ctx, f)
@@ -274,13 +331,25 @@ func (m *Manager) serve(ctx context.Context, f *forwarder) {
 			}
 			return
 		}
-		f.connections.Add(1)
 		go proxyConnection(ctx, conn, f)
 	}
 }
 
 func proxyConnection(ctx context.Context, inbound net.Conn, f *forwarder) {
 	defer inbound.Close()
+	f.connections.Add(1)
+	f.active.Add(1)
+	record := connRecord{Remote: inbound.RemoteAddr().String(), StartedAt: time.Now().Unix()}
+	var connIn, connOut atomic.Int64
+	defer func() {
+		f.active.Add(-1)
+		record.EndedAt = time.Now().Unix()
+		record.BytesIn = connIn.Load()
+		record.BytesOut = connOut.Load()
+		if f.conns != nil {
+			f.conns.add(record)
+		}
+	}()
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	outbound, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(f.rule.TargetHost, fmt.Sprint(f.rule.TargetPort)))
 	if err != nil {
@@ -289,8 +358,14 @@ func proxyConnection(ctx context.Context, inbound net.Conn, f *forwarder) {
 	}
 	defer outbound.Close()
 	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(counterWriter{Writer: outbound, n: &f.bytesIn}, inbound); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(counterWriter{Writer: inbound, n: &f.bytesOut}, outbound); done <- struct{}{} }()
+	go func() {
+		_, _ = io.Copy(counterWriter{Writer: outbound, n: &f.bytesIn, at: &f.lastActivity}, counterReader{Reader: inbound, n: &connIn})
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(counterWriter{Writer: inbound, n: &f.bytesOut, at: &f.lastActivity}, counterReader{Reader: outbound, n: &connOut})
+		done <- struct{}{}
+	}()
 	select {
 	case <-ctx.Done():
 	case <-done:
@@ -329,12 +404,46 @@ func (m *Manager) Status(rule Rule) RuleStatus {
 	m.mu.RUnlock()
 	if f != nil {
 		status.Running = true
+		status.Active = int(f.active.Load())
 		status.Connections = f.connections.Load()
 		status.BytesIn = f.bytesIn.Load()
 		status.BytesOut = f.bytesOut.Load()
 		status.LastError, _ = f.lastError.Load().(string)
+		status.StartedAt = &f.startedAt
+		if last := f.lastActivity.Load(); last > 0 {
+			t := time.Unix(0, last).UTC()
+			status.LastActivity = &t
+		}
 	}
 	return status
+}
+
+func (m *Manager) RecentConnections(id string) []connRecord {
+	m.mu.RLock()
+	f := m.forwarders[id]
+	m.mu.RUnlock()
+	if f == nil {
+		return nil
+	}
+	return f.conns.list()
+}
+
+func (m *Manager) MetricsSnapshot() []RuleMetric {
+	m.mu.RLock()
+	out := make([]RuleMetric, 0, len(m.forwarders))
+	for id, f := range m.forwarders {
+		out = append(out, RuleMetric{
+			Key:         id,
+			Name:        f.rule.Name,
+			BytesIn:     f.bytesIn.Load(),
+			BytesOut:    f.bytesOut.Load(),
+			Connections: f.connections.Load(),
+			Active:      int(f.active.Load()),
+		})
+	}
+	m.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 func validateRule(rule Rule) error {
@@ -366,9 +475,18 @@ type App struct {
 	adminEndpoint  string
 	autoConfigFile string
 	peerFile       string
+	metrics        *MetricsStore
+	events         *EventLog
+	node           *NodeCollector
 	autoMu         sync.Mutex
 	autoRunnerMu   sync.Mutex
 	autoCancel     context.CancelFunc
+}
+
+func (a *App) event(level, category, format string, args ...any) {
+	if a.events != nil {
+		a.events.Appendf(level, category, format, args...)
+	}
 }
 
 func (a *App) routes() http.Handler {
@@ -390,7 +508,12 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/rules/{id}", a.handleDeleteRule)
 	mux.HandleFunc("POST /api/rules/{id}/start", a.handleStartRule)
 	mux.HandleFunc("POST /api/rules/{id}/stop", a.handleStopRule)
+	mux.HandleFunc("GET /api/rules/{id}/connections", a.handleRuleConnections)
 	mux.HandleFunc("POST /api/test-target", a.handleTestTarget)
+	mux.HandleFunc("GET /api/overview", a.handleOverview)
+	mux.HandleFunc("GET /api/node", a.handleNode)
+	mux.HandleFunc("GET /api/metrics/series", a.handleMetricsSeries)
+	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	static, _ := fs.Sub(webFiles, "web")
 	mux.Handle("/", http.FileServer(http.FS(static)))
@@ -447,8 +570,10 @@ func (a *App) handleUpdatePeers(w http.ResponseWriter, r *http.Request) {
 	if err := a.hotReloadPeers(oldPeers, peers); err != nil {
 		result.RestartNeeded = true
 		result.HotReloadError = err.Error()
+		a.event("warn", "peers", "保存 %d 个中继失败，热加载错误：%s", len(peers), err.Error())
 	} else {
 		result.HotReloaded = true
+		a.event("info", "peers", "保存并热加载 %d 个中继节点", len(peers))
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -484,6 +609,7 @@ func (a *App) handleMeasurePeers(w http.ResponseWriter, r *http.Request) {
 	}
 	measured := measurePeerLatencies(r.Context(), targets, timeout)
 	sortMeasuredPeers(measured)
+	a.event("info", "peers", "测速完成 %d 个中继节点", len(measured))
 	writeJSON(w, http.StatusOK, measured)
 }
 
@@ -559,6 +685,7 @@ func (a *App) handlePublicPeers(w http.ResponseWriter, r *http.Request) {
 	}
 	countries := splitCountries(r.URL.Query().Get("countries"))
 	peers = filterPeersByCountries(peers, countries)
+	a.event("info", "peers", "从 publicpeers 拉取到 %d 个在线节点", len(peers))
 	writeJSON(w, http.StatusOK, peers)
 }
 
@@ -597,6 +724,11 @@ func (a *App) handleUpdateAutoSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.restartAutoPeers(settings)
+	if settings.Enabled {
+		a.event("info", "auto", "开启自动中继选择（国家 %v，上限 %d，每 %d 分钟）", settings.Countries, settings.Limit, settings.IntervalMinutes)
+	} else {
+		a.event("info", "auto", "关闭自动中继选择")
+	}
 	writeJSON(w, http.StatusOK, settings)
 }
 
@@ -607,6 +739,62 @@ func (a *App) handleRules(w http.ResponseWriter, _ *http.Request) {
 		out = append(out, a.manager.Status(rule))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *App) handleOverview(w http.ResponseWriter, _ *http.Request) {
+	address := readTrimmed(a.addressFile)
+	rules := a.store.List()
+	out := make([]RuleStatus, 0, len(rules))
+	for _, rule := range rules {
+		out = append(out, a.manager.Status(rule))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": map[string]any{"address": address, "ready": address != "", "network_status": readTrimmed(a.statusFile)},
+		"node":   a.node.Snapshot(),
+		"rules":  out,
+	})
+}
+
+func (a *App) handleNode(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, a.node.Snapshot())
+}
+
+func (a *App) handleMetricsSeries(w http.ResponseWriter, r *http.Request) {
+	window := r.URL.Query().Get("window")
+	if window == "" {
+		window = "day"
+	}
+	var keys []string
+	for _, field := range strings.Split(r.URL.Query().Get("rules"), ",") {
+		if key := strings.TrimSpace(field); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	interval, series := a.metrics.Query(window, keys)
+	if interval == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("unknown window"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"window": window, "interval_s": interval, "series": series})
+}
+
+func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
+	limit := 60
+	if value := r.URL.Query().Get("limit"); value != "" {
+		if n, err := strconv.Atoi(value); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	writeJSON(w, http.StatusOK, a.events.List(limit))
+}
+
+func (a *App) handleRuleConnections(w http.ResponseWriter, r *http.Request) {
+	rule, ok := a.findRule(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, os.ErrNotExist)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rule": rule.Name, "connections": a.manager.RecentConnections(rule.ID)})
 }
 
 func decodeRule(r *http.Request) (Rule, error) {
@@ -639,6 +827,7 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.event("info", "rule", "创建发布规则 %q（监听 :%d → %s:%d）", saved.Name, saved.ListenPort, saved.TargetHost, saved.TargetPort)
 	writeJSON(w, http.StatusCreated, a.manager.Status(saved))
 }
 
@@ -675,15 +864,21 @@ func (a *App) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.event("info", "rule", "更新发布规则 %q", saved.Name)
 	writeJSON(w, http.StatusOK, a.manager.Status(saved))
 }
 
 func (a *App) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	rule, found := a.findRule(id)
 	a.manager.Stop(id)
 	if err := a.store.Delete(id); err != nil {
 		writeError(w, http.StatusNotFound, err)
 		return
+	}
+	a.metrics.Remove(id)
+	if found {
+		a.event("info", "rule", "删除发布规则 %q", rule.Name)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -703,6 +898,7 @@ func (a *App) handleStartRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
+	a.event("info", "rule", "启动发布规则 %q", saved.Name)
 	writeJSON(w, http.StatusOK, a.manager.Status(saved))
 }
 
@@ -719,6 +915,7 @@ func (a *App) handleStopRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	a.event("info", "rule", "停止发布规则 %q", saved.Name)
 	writeJSON(w, http.StatusOK, a.manager.Status(saved))
 }
 
@@ -730,9 +927,11 @@ func (a *App) handleTestTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	latency, err := testTCP(rule.TargetHost, rule.TargetPort, 5*time.Second)
 	if err != nil {
+		a.event("warn", "rule", "目标连通性测试失败 %s:%d：%v", rule.TargetHost, rule.TargetPort, err)
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	a.event("info", "rule", "目标连通性测试成功 %s:%d，耗时 %.1f ms", rule.TargetHost, rule.TargetPort, latency)
 	writeJSON(w, http.StatusOK, map[string]any{"reachable": true, "latency_ms": latency})
 }
 
@@ -869,30 +1068,38 @@ func filterPeersByCountries(peers []PublicPeer, countries []string) []PublicPeer
 }
 
 func measurePeerLatencies(ctx context.Context, peers []PublicPeer, timeout time.Duration) []PublicPeer {
-	measured := make([]PublicPeer, 0, len(peers))
-	for _, peer := range peers {
+	measured := make([]PublicPeer, len(peers))
+	copy(measured, peers)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	for i := range measured {
+		peer := &measured[i]
 		if !isTCPPeer(peer.Address) {
 			peer.LatencyError = "protocol is not TCP measurable"
-			measured = append(measured, peer)
 			continue
 		}
 		hostPort, err := peerHostPort(peer.Address)
 		if err != nil {
 			peer.LatencyError = err.Error()
-			measured = append(measured, peer)
 			continue
 		}
-		started := time.Now()
-		dialer := net.Dialer{Timeout: timeout}
-		conn, err := dialer.DialContext(ctx, "tcp", hostPort)
-		if err != nil {
-			peer.LatencyError = err.Error()
-		} else {
-			peer.LatencyMS = durationMS(time.Since(started))
-			_ = conn.Close()
-		}
-		measured = append(measured, peer)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(p *PublicPeer, hp string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			started := time.Now()
+			dialer := net.Dialer{Timeout: timeout}
+			conn, err := dialer.DialContext(ctx, "tcp", hp)
+			if err != nil {
+				p.LatencyError = err.Error()
+			} else {
+				p.LatencyMS = durationMS(time.Since(started))
+				_ = conn.Close()
+			}
+		}(peer, hostPort)
 	}
+	wg.Wait()
 	return measured
 }
 
@@ -939,7 +1146,7 @@ func peerHostPort(address string) (string, error) {
 }
 
 func defaultAutoSettings() PeerAutoSettings {
-	return PeerAutoSettings{Enabled: false, Countries: []string{}, Limit: 2, IntervalMinutes: 360, TimeoutMS: 1500}
+	return PeerAutoSettings{Enabled: true, Countries: []string{}, Limit: 2, IntervalMinutes: 360, TimeoutMS: 1500}
 }
 
 func normalizeAutoSettings(settings PeerAutoSettings) (PeerAutoSettings, error) {
@@ -1026,6 +1233,7 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 		if saveSettings {
 			_ = a.writeAutoSettings(settings)
 		}
+		a.event("warn", "auto", "自动中继选择失败：%v", err)
 		return settings, err
 	}
 	peers = filterPeersByCountries(peers, settings.Countries)
@@ -1050,6 +1258,7 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 		if saveSettings {
 			_ = a.writeAutoSettings(settings)
 		}
+		a.event("warn", "auto", "自动中继选择失败：没有可达的公共节点")
 		return settings, errors.New(settings.LastError)
 	}
 	if err := writePeers(a.configFile, selected); err != nil {
@@ -1057,6 +1266,7 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 		if saveSettings {
 			_ = a.writeAutoSettings(settings)
 		}
+		a.event("warn", "auto", "自动中继选择写入失败：%v", err)
 		return settings, err
 	}
 	if err := a.hotReloadPeers(oldPeers, selected); err != nil {
@@ -1064,6 +1274,7 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 		if saveSettings {
 			_ = a.writeAutoSettings(settings)
 		}
+		a.event("warn", "auto", "自动中继选择热加载失败：%v", err)
 		return settings, err
 	}
 	settings.LastError = ""
@@ -1072,6 +1283,7 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 			return settings, err
 		}
 	}
+	a.event("info", "auto", "自动中继选择完成，选中 %d 个节点", len(selected))
 	return settings, nil
 }
 
@@ -1287,13 +1499,30 @@ func watchAddress(ctx context.Context, a *App) {
 			}
 			last = address
 			a.manager.SetAddress(address)
+			a.event("info", "node", "节点 IPv6 地址已就绪：%s", address)
 			for _, rule := range a.store.List() {
 				if rule.Enabled {
 					if err := a.manager.Start(rule); err != nil {
 						log.Printf("start rule %s: %v", rule.ID, err)
+						a.event("warn", "rule", "自动启动规则 %q 失败：%v", rule.Name, err)
 					}
 				}
 			}
+		}
+	}
+}
+
+func watchNode(ctx context.Context, a *App) {
+	waitForNodeSocket(ctx, a.adminEndpoint, nodeSocketWaitTimeout)
+	ticker := time.NewTicker(nodePollInterval)
+	defer ticker.Stop()
+	a.node.Poll(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.node.Poll(ctx)
 		}
 	}
 }
@@ -1379,6 +1608,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	metrics, err := OpenMetrics(filepath.Join(*dataDir, "metrics.json"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	events, err := OpenEventLog(filepath.Join(*dataDir, "events.json"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	app := &App{
 		ctx:            ctx,
 		store:          store,
@@ -1389,7 +1626,16 @@ func main() {
 		adminEndpoint:  "unix://" + filepath.Join(*runDir, "admin.sock"),
 		autoConfigFile: filepath.Join(*dataDir, "peer-auto.json"),
 		peerFile:       filepath.Join(*dataDir, "peer-candidates.json"),
+		metrics:        metrics,
+		events:         events,
+		node:           NewNodeCollector("unix://" + filepath.Join(*runDir, "admin.sock")),
 	}
+	app.node.SetOnError(func(message string) {
+		app.event("warn", "node", "节点信息读取失败：%s", message)
+	})
+	sampler := &MetricsSampler{store: metrics, rules: app.manager.MetricsSnapshot, node: app.node.NodeCumulative}
+	go sampler.Run(ctx)
+	go watchNode(ctx, app)
 	go watchAddress(ctx, app)
 	if settings, err := app.readAutoSettings(); err == nil {
 		app.restartAutoPeers(settings)
@@ -1400,6 +1646,8 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		app.manager.StopAll()
+		app.metrics.Close()
+		app.events.Close()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdown)
