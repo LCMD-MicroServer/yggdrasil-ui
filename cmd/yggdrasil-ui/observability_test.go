@@ -38,7 +38,7 @@ func TestMetricsPersistRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Truncate(time.Minute)
 	for i := 0; i < 3; i++ {
 		now := base.Add(time.Duration(i) * 60 * time.Second)
 		store.Record(now, []MetricEntry{{Key: "rule-1", BytesIn: int64(i) * 100, Connections: int64(i)}})

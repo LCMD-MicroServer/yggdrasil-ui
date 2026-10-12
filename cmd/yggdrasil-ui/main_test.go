@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -12,6 +13,17 @@ import (
 	"testing"
 	"time"
 )
+
+func freeTCP6Port(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return port
+}
 
 func TestStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rules.json")
@@ -178,6 +190,89 @@ func TestManagerForwardsTCP(t *testing.T) {
 	if string(buf) != "pong" {
 		t.Fatalf("got %q", buf)
 	}
+}
+
+func TestManagerRestartsDeadForwarder(t *testing.T) {
+	manager := NewManager()
+	manager.SetAddress("::1")
+	rule := Rule{ID: "rule-1", Name: "Web", ListenPort: freeTCP6Port(t), TargetHost: "example.com", TargetPort: 80, Enabled: true}
+	if err := manager.Start(rule); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.RLock()
+	f := manager.forwarders[rule.ID]
+	manager.mu.RUnlock()
+	if f == nil {
+		t.Fatal("forwarder was not started")
+	}
+	_ = f.listener.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(manager.RunningIDs()) > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(manager.RunningIDs()) != 0 {
+		t.Fatal("dead forwarder was not cleaned up")
+	}
+	if err := manager.Start(rule); err != nil {
+		t.Fatalf("restart failed: %v", err)
+	}
+	if len(manager.RunningIDs()) != 1 {
+		t.Fatal("forwarder was not restarted")
+	}
+	manager.StopAll()
+}
+
+func TestWatchAddressReconcilesRules(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(filepath.Join(dir, "rules.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := freeTCP6Port(t)
+	rule, err := store.Save(Rule{Name: "Web", ListenPort: port, TargetHost: "example.com", TargetPort: 80, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addressFile := filepath.Join(dir, "address")
+	if err := os.WriteFile(addressFile, []byte("::1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := &App{store: store, manager: NewManager(), addressFile: addressFile, statusFile: filepath.Join(dir, "status")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watchAddress(ctx, app)
+
+	waitFor(t, func() bool { return len(app.manager.RunningIDs()) == 1 })
+
+	// Simulate the listener dying; reconciliation must bring it back.
+	app.manager.mu.RLock()
+	f := app.manager.forwarders[rule.ID]
+	app.manager.mu.RUnlock()
+	if f == nil {
+		t.Fatal("rule was not started")
+	}
+	_ = f.listener.Close()
+	waitFor(t, func() bool { return len(app.manager.RunningIDs()) == 0 })
+	waitFor(t, func() bool { return len(app.manager.RunningIDs()) == 1 })
+
+	// Disabling the rule must stop the listener.
+	rule.Enabled = false
+	if _, err := store.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(app.manager.RunningIDs()) == 0 })
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition was not met in time")
 }
 
 func TestRuleAPIWithoutNetwork(t *testing.T) {

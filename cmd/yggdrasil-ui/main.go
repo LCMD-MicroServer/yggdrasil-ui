@@ -277,6 +277,7 @@ type forwarder struct {
 	lastActivity atomic.Int64
 	conns        *connRing
 	lastError    atomic.Value
+	done         chan struct{}
 }
 
 type Manager struct {
@@ -302,8 +303,13 @@ func (m *Manager) Start(rule Rule) error {
 	if m.address == "" {
 		return errors.New("Yggdrasil address is not ready")
 	}
-	if _, ok := m.forwarders[rule.ID]; ok {
-		return nil
+	if existing, ok := m.forwarders[rule.ID]; ok {
+		select {
+		case <-existing.done:
+			delete(m.forwarders, rule.ID)
+		default:
+			return nil
+		}
 	}
 	for _, existing := range m.forwarders {
 		if existing.rule.ListenPort == rule.ListenPort {
@@ -315,7 +321,7 @@ func (m *Manager) Start(rule Rule) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	f := &forwarder{rule: rule, listener: listener, cancel: cancel, startedAt: time.Now().UTC(), conns: newConnRing(50)}
+	f := &forwarder{rule: rule, listener: listener, cancel: cancel, startedAt: time.Now().UTC(), conns: newConnRing(50), done: make(chan struct{})}
 	f.lastError.Store("")
 	m.forwarders[rule.ID] = f
 	go m.serve(ctx, f)
@@ -323,16 +329,36 @@ func (m *Manager) Start(rule Rule) error {
 }
 
 func (m *Manager) serve(ctx context.Context, f *forwarder) {
+	defer close(f.done)
 	for {
 		conn, err := f.listener.Accept()
 		if err != nil {
 			if ctx.Err() == nil {
 				f.lastError.Store(err.Error())
+				m.removeForwarder(f)
 			}
 			return
 		}
 		go proxyConnection(ctx, conn, f)
 	}
+}
+
+func (m *Manager) removeForwarder(f *forwarder) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if current, ok := m.forwarders[f.rule.ID]; ok && current == f {
+		delete(m.forwarders, f.rule.ID)
+	}
+}
+
+func (m *Manager) RunningIDs() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ids := make([]string, 0, len(m.forwarders))
+	for id := range m.forwarders {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func proxyConnection(ctx context.Context, inbound net.Conn, f *forwarder) {
@@ -1487,25 +1513,42 @@ func readTrimmed(path string) string {
 func watchAddress(ctx context.Context, a *App) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	last := ""
+	address := ""
+	lastErrors := map[string]string{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			address := readTrimmed(a.addressFile)
-			if address == "" || address == last {
+			current := readTrimmed(a.addressFile)
+			if current == "" {
 				continue
 			}
-			last = address
-			a.manager.SetAddress(address)
-			a.event("info", "node", "节点 IPv6 地址已就绪：%s", address)
+			if current != address {
+				address = current
+				a.manager.SetAddress(address)
+				a.manager.StopAll()
+				a.event("info", "node", "节点 IPv6 地址已就绪：%s", address)
+			}
+			enabled := map[string]bool{}
 			for _, rule := range a.store.List() {
-				if rule.Enabled {
-					if err := a.manager.Start(rule); err != nil {
+				if !rule.Enabled {
+					continue
+				}
+				enabled[rule.ID] = true
+				if err := a.manager.Start(rule); err != nil {
+					if lastErrors[rule.ID] != err.Error() {
 						log.Printf("start rule %s: %v", rule.ID, err)
 						a.event("warn", "rule", "自动启动规则 %q 失败：%v", rule.Name, err)
+						lastErrors[rule.ID] = err.Error()
 					}
+					continue
+				}
+				delete(lastErrors, rule.ID)
+			}
+			for _, id := range a.manager.RunningIDs() {
+				if !enabled[id] {
+					a.manager.Stop(id)
 				}
 			}
 		}
