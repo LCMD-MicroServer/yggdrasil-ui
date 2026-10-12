@@ -1,7 +1,11 @@
 application:
   subdomain: yggdrasil-ui
-  routes:
-    - /=http://publisher.cloud.lazycat.app.yggdrasil-ui.lzcapp:8080/
+  background_task: true
+  public_path:
+    - /
+  upstreams:
+    - location: /
+      backend: http://host.lzcapp:8080/
 services:
   publisher:
     image: embed:publisher
@@ -9,6 +13,8 @@ services:
       - /lzcapp/var/yggdrasil-ui:/var/lib/yggdrasil-ui
       - /lzcapp/var/yggdrasil:/var/lib/yggdrasil
       - /lzcapp/var/yggdrasil-runtime:/run/yggdrasil
+    network_mode: host
+    netadmin: true
     healthcheck:
       test:
         - CMD

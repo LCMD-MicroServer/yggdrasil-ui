@@ -14,3 +14,4 @@ compose_override:
         - /dev/net/tun:/dev/net/tun
       cap_add:
         - NET_ADMIN
+        - NET_RAW

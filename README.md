@@ -5,7 +5,7 @@
 ## 功能
 
 - 持久化 Yggdrasil 身份和 IPv6 地址
-- 本地 Docker 部署默认使用 host network，使 Yggdrasil `ygg0` 接入宿主机网络命名空间
+- 本地 Docker 和 LazyCat 部署默认使用 host network，使 Yggdrasil `ygg0` 接入宿主机网络命名空间
 - TCP 发布规则的创建、编辑、启停和删除
 - 目标服务连通性测试
 - 端口冲突检测
@@ -14,7 +14,7 @@
 - 可观测性：实时吞吐/连接曲线、节点与 Peer 健康状态、事件审计日志（新增）
 - LazyCat LPK V2 构建配置
 
-本地 Docker 部署启动后，宿主机会获得一个 Yggdrasil IPv6 地址。其他已经接入同一个 Yggdrasil 网络的设备可以直接访问 `[节点 IPv6]:端口`，前提是宿主机上的服务监听了该地址或监听了所有地址，并且防火墙允许访问。
+本地 Docker 或 LazyCat 部署启动后，宿主机会获得一个 Yggdrasil IPv6 地址。其他已经接入同一个 Yggdrasil 网络的设备可以直接访问 `[节点 IPv6]:端口`，前提是宿主机上的服务监听了该地址或监听了所有地址，并且防火墙允许访问。
 
 管理服务默认禁止转发到 `localhost`、`127.0.0.1` 和 `::1`，避免绕过 LazyCat 鉴权发布管理接口。发布到 Yggdrasil 的服务不会自动获得鉴权保护，目标服务必须自行处理身份认证。
 
@@ -38,7 +38,7 @@
 
 管理页面顶部会显示节点 IPv6 和网络状态：
 
-- 显示 IPv6 地址表示本机 Yggdrasil 地址已生成；本地 Docker 部署时，这也是宿主机的 Yggdrasil 地址。
+- 显示 IPv6 地址表示本机 Yggdrasil 地址已生成；host network 部署时，这也是宿主机的 Yggdrasil 地址。
 - 显示 `Yggdrasil 节点已连接` 表示至少有 Peer 连接成功。
 - 发布规则列表中显示 `运行中` 表示该端口已经监听在节点 IPv6 上。
 - 顶部网络状态会在节点已连接时显示当前 Peer 的平均连接耗时。
@@ -93,6 +93,8 @@ go run ./cmd/yggdrasil-ui --yggdrasil-script='' --data-dir=/tmp/yggdrasil-ui
 
 ## LazyCat 构建
 
+LPK manifest 参考 Tailscale LazyCat App 的内核网络模式：服务使用 `network_mode: host` 和 `netadmin: true`，应用入口转发到 `host.lzcapp:8080`。构建覆盖配置会挂载 `/dev/net/tun`，并授予 `NET_ADMIN`、`NET_RAW`。
+
 ```bash
 lzc-cli project lint
 lzc-cli project release -o dist-lpk/yggdrasil-ui.lpk
@@ -100,7 +102,7 @@ lzc-cli project release -o dist-lpk/yggdrasil-ui.lpk
 
 ## 当前限制
 
-- 本地 Docker 整机接入依赖特权 host network；rootless Podman、LazyCat LPK 或其他受限运行时如果不允许创建宿主机 TUN，则仍是容器内 Yggdrasil 节点，只能通过发布规则暴露服务
+- 整机接入依赖 host network、TUN 设备和网络管理权限；如果运行时不允许创建宿主机 TUN，则仍是容器内 Yggdrasil 节点，只能通过发布规则暴露服务
 - 发布规则仅支持 TCP
 - 一个应用实例对应一个 Yggdrasil 身份
 - 使用容器隔离模式时，发布规则目标必须能从应用容器网络直接访问
