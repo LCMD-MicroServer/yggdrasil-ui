@@ -3,6 +3,7 @@ services:
     build: .
     network_mode: host
     command: ["--listen=127.0.0.1:8080"]
+    privileged: true
     cap_add:
       - NET_ADMIN
     devices:

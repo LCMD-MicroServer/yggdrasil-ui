@@ -67,7 +67,7 @@
 
 ## 本地运行
 
-需要 `/dev/net/tun` 和 `NET_ADMIN`：
+整机接入需要容器有权限在宿主网络命名空间创建 TUN 设备。推荐使用 rootful Docker：
 
 ```bash
 docker compose up --build
@@ -75,7 +75,15 @@ docker compose up --build
 
 管理页面位于 `http://127.0.0.1:8080`。
 
-默认的 `compose.yml` 使用 `network_mode: host`，因此 Yggdrasil TUN 接口会创建在宿主机上。这种模式更接近 Tailscale 的“这台机器接入网络”：其他 Yggdrasil 设备可以访问宿主机上真实监听的 TCP/UDP 服务，不需要逐条创建发布规则。发布规则仍可用于把某个容器或局域网目标服务映射到节点 IPv6 的指定端口。
+默认的 `compose.yml` 使用 `network_mode: host` 和 `privileged: true`，因此 Yggdrasil TUN 接口应创建在宿主机上。这种模式更接近 Tailscale 的“这台机器接入网络”：其他 Yggdrasil 设备可以访问宿主机上真实监听的 TCP/UDP 服务，不需要逐条创建发布规则。发布规则仍可用于把某个容器或局域网目标服务映射到节点 IPv6 的指定端口。
+
+如果使用 rootless Podman 或受限容器运行时，`network_mode: host` 可能仍然无法授予创建宿主机 `ygg0` 的权限。可以用下面的命令确认：
+
+```bash
+ip link show ygg0
+```
+
+如果宿主机没有 `ygg0`，说明当前运行时仍把 TUN 创建限制在容器内，或拒绝了 TUN 创建。此时需要改用 rootful Docker/宿主机 systemd 服务运行 Yggdrasil，或者继续使用发布规则模式。
 
 只测试管理服务而不启动 Yggdrasil：
 
@@ -92,7 +100,7 @@ lzc-cli project release -o dist-lpk/yggdrasil-ui.lpk
 
 ## 当前限制
 
-- 本地 Docker 整机接入依赖 host network；LazyCat LPK 运行时如果不允许 host network，则仍是容器内 Yggdrasil 节点，只能通过发布规则暴露服务
+- 本地 Docker 整机接入依赖特权 host network；rootless Podman、LazyCat LPK 或其他受限运行时如果不允许创建宿主机 TUN，则仍是容器内 Yggdrasil 节点，只能通过发布规则暴露服务
 - 发布规则仅支持 TCP
 - 一个应用实例对应一个 Yggdrasil 身份
 - 使用容器隔离模式时，发布规则目标必须能从应用容器网络直接访问
