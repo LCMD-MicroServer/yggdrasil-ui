@@ -1,10 +1,11 @@
-# Yggdrasil Service Publisher
+# Yggdrasil Host Access
 
-在懒猫微服中运行一个持久化 Yggdrasil 节点，并将应用容器或局域网内可达的 TCP 服务发布到该节点的固定 IPv6 地址。
+运行一个持久化 Yggdrasil 节点，让其他 Yggdrasil 设备可以访问这台主机；同时保留 TCP 发布规则，用于在容器隔离环境中按端口发布服务。
 
 ## 功能
 
 - 持久化 Yggdrasil 身份和 IPv6 地址
+- 本地 Docker 部署默认使用 host network，使 Yggdrasil `ygg0` 接入宿主机网络命名空间
 - TCP 发布规则的创建、编辑、启停和删除
 - 目标服务连通性测试
 - 端口冲突检测
@@ -12,6 +13,8 @@
 - 累计连接数与流量统计
 - 可观测性：实时吞吐/连接曲线、节点与 Peer 健康状态、事件审计日志（新增）
 - LazyCat LPK V2 构建配置
+
+本地 Docker 部署启动后，宿主机会获得一个 Yggdrasil IPv6 地址。其他已经接入同一个 Yggdrasil 网络的设备可以直接访问 `[节点 IPv6]:端口`，前提是宿主机上的服务监听了该地址或监听了所有地址，并且防火墙允许访问。
 
 管理服务默认禁止转发到 `localhost`、`127.0.0.1` 和 `::1`，避免绕过 LazyCat 鉴权发布管理接口。发布到 Yggdrasil 的服务不会自动获得鉴权保护，目标服务必须自行处理身份认证。
 
@@ -35,12 +38,12 @@
 
 管理页面顶部会显示节点 IPv6 和网络状态：
 
-- 显示 IPv6 地址表示本机 Yggdrasil 地址已生成，可以作为服务发布入口。
+- 显示 IPv6 地址表示本机 Yggdrasil 地址已生成；本地 Docker 部署时，这也是宿主机的 Yggdrasil 地址。
 - 显示 `Yggdrasil 节点已连接` 表示至少有 Peer 连接成功。
 - 发布规则列表中显示 `运行中` 表示该端口已经监听在节点 IPv6 上。
 - 顶部网络状态会在节点已连接时显示当前 Peer 的平均连接耗时。
 
-外部访问格式为 `[节点 IPv6]:发布端口`。
+整机接入模式下，外部访问格式为 `[节点 IPv6]:宿主机服务端口`。发布规则模式下，外部访问格式为 `[节点 IPv6]:发布端口`。
 
 ## 中继选择
 
@@ -72,6 +75,8 @@ docker compose up --build
 
 管理页面位于 `http://127.0.0.1:8080`。
 
+默认的 `compose.yml` 使用 `network_mode: host`，因此 Yggdrasil TUN 接口会创建在宿主机上。这种模式更接近 Tailscale 的“这台机器接入网络”：其他 Yggdrasil 设备可以访问宿主机上真实监听的 TCP/UDP 服务，不需要逐条创建发布规则。发布规则仍可用于把某个容器或局域网目标服务映射到节点 IPv6 的指定端口。
+
 只测试管理服务而不启动 Yggdrasil：
 
 ```bash
@@ -87,8 +92,9 @@ lzc-cli project release -o dist-lpk/yggdrasil-ui.lpk
 
 ## 当前限制
 
-- 仅支持 TCP
+- 本地 Docker 整机接入依赖 host network；LazyCat LPK 运行时如果不允许 host network，则仍是容器内 Yggdrasil 节点，只能通过发布规则暴露服务
+- 发布规则仅支持 TCP
 - 一个应用实例对应一个 Yggdrasil 身份
-- 目标必须能从应用容器网络直接访问
+- 使用容器隔离模式时，发布规则目标必须能从应用容器网络直接访问
 - 中继 Peer 会尝试热加载；如果当前 Yggdrasil admin socket 或 `yggdrasilctl` 不可用，需要重启应用加载新配置
 - 编辑规则会导致其累计计数器归零，监控曲线出现一次回落（属于预期行为）
