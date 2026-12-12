@@ -492,21 +492,26 @@ func validateRule(rule Rule) error {
 }
 
 type App struct {
-	ctx            context.Context
-	store          *Store
-	manager        *Manager
-	addressFile    string
-	statusFile     string
-	configFile     string
-	adminEndpoint  string
-	autoConfigFile string
-	peerFile       string
-	metrics        *MetricsStore
-	events         *EventLog
-	node           *NodeCollector
-	autoMu         sync.Mutex
-	autoRunnerMu   sync.Mutex
-	autoCancel     context.CancelFunc
+	ctx                context.Context
+	store              *Store
+	manager            *Manager
+	jumper             *JumperManager
+	jumperSettingsFile string
+	netdev             *NetCollector
+	discovery          *Discovery
+	discoveryFile      string
+	addressFile        string
+	statusFile         string
+	configFile         string
+	adminEndpoint      string
+	autoConfigFile     string
+	peerFile           string
+	metrics            *MetricsStore
+	events             *EventLog
+	node               *NodeCollector
+	autoMu             sync.Mutex
+	autoRunnerMu       sync.Mutex
+	autoCancel         context.CancelFunc
 }
 
 func (a *App) event(level, category, format string, args ...any) {
@@ -536,8 +541,18 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /api/rules/{id}/stop", a.handleStopRule)
 	mux.HandleFunc("GET /api/rules/{id}/connections", a.handleRuleConnections)
 	mux.HandleFunc("POST /api/test-target", a.handleTestTarget)
+	mux.HandleFunc("GET /api/jumper", a.handleJumper)
+	mux.HandleFunc("PUT /api/jumper", a.handleUpdateJumper)
+	mux.HandleFunc("POST /api/jumper/start", a.handleStartJumper)
+	mux.HandleFunc("POST /api/jumper/stop", a.handleStopJumper)
+	mux.HandleFunc("POST /api/jumper/logs/clear", a.handleClearJumperLogs)
 	mux.HandleFunc("GET /api/overview", a.handleOverview)
 	mux.HandleFunc("GET /api/node", a.handleNode)
+	mux.HandleFunc("GET /api/interfaces", a.handleInterfaces)
+	mux.HandleFunc("GET /api/discovery", a.handleDiscovery)
+	mux.HandleFunc("PUT /api/discovery", a.handleUpdateDiscovery)
+	mux.HandleFunc("POST /api/discovery/scan", a.handleDiscoveryScan)
+	mux.HandleFunc("GET /api/discovery/lobby", a.handleDiscoveryLobby)
 	mux.HandleFunc("GET /api/metrics/series", a.handleMetricsSeries)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
@@ -588,20 +603,20 @@ func (a *App) handleUpdatePeers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldPeers, _ := readPeers(a.configFile)
-	if err := writePeers(a.configFile, peers); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	applied, err := a.switchPeers(r.Context(), oldPeers, peers)
+	if err != nil {
+		// The previous list is still in effect: report it and say why.
+		a.event("warn", "peers", "应用中继列表失败：%v", err)
+		writeJSON(w, http.StatusOK, PeerSettings{
+			Peers:           applied,
+			ConfigAvailable: true,
+			RestartNeeded:   true,
+			HotReloadError:  err.Error(),
+		})
 		return
 	}
-	result := PeerSettings{Peers: peers, ConfigAvailable: true}
-	if err := a.hotReloadPeers(oldPeers, peers); err != nil {
-		result.RestartNeeded = true
-		result.HotReloadError = err.Error()
-		a.event("warn", "peers", "保存 %d 个中继失败，热加载错误：%s", len(peers), err.Error())
-	} else {
-		result.HotReloaded = true
-		a.event("info", "peers", "保存并热加载 %d 个中继节点", len(peers))
-	}
-	writeJSON(w, http.StatusOK, result)
+	a.event("info", "peers", "保存并热加载 %d 个中继节点", len(applied))
+	writeJSON(w, http.StatusOK, PeerSettings{Peers: applied, ConfigAvailable: true, HotReloaded: true})
 }
 
 func (a *App) handleMeasurePeers(w http.ResponseWriter, r *http.Request) {
@@ -779,6 +794,12 @@ func (a *App) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"node":   a.node.Snapshot(),
 		"rules":  out,
 	})
+}
+
+// metricsSnapshot 汇总发布规则的累计计数器，
+// 供采样器写入同一条时间线（__all__ 因此代表全部转发流量）。
+func (a *App) metricsSnapshot() []RuleMetric {
+	return a.manager.MetricsSnapshot()
 }
 
 func (a *App) handleNode(w http.ResponseWriter, _ *http.Request) {
@@ -1287,29 +1308,28 @@ func (a *App) runAutoPeerSelection(ctx context.Context, settings PeerAutoSetting
 		a.event("warn", "auto", "自动中继选择失败：没有可达的公共节点")
 		return settings, errors.New(settings.LastError)
 	}
-	if err := writePeers(a.configFile, selected); err != nil {
+	if best := minMeasuredLatency(measured); best < peerImplausibleLatencyMS {
+		// Typical of a host behind a local transparent proxy: every TCP connect
+		// is answered instantly, so the ranking carries no information.
+		a.event("warn", "auto", "测速最低仅 %.2f ms，疑似被本地透明代理劫持，延迟排序不可信；本次以实际建链结果为准", best)
+	}
+	applied, err := a.switchPeers(ctx, oldPeers, selected)
+	if err != nil {
 		settings.LastError = err.Error()
 		if saveSettings {
 			_ = a.writeAutoSettings(settings)
 		}
-		a.event("warn", "auto", "自动中继选择写入失败：%v", err)
+		a.event("warn", "auto", "自动中继选择未生效：%v", err)
 		return settings, err
 	}
-	if err := a.hotReloadPeers(oldPeers, selected); err != nil {
-		settings.LastError = "hot reload failed: " + err.Error()
-		if saveSettings {
-			_ = a.writeAutoSettings(settings)
-		}
-		a.event("warn", "auto", "自动中继选择热加载失败：%v", err)
-		return settings, err
-	}
+	settings.LastSelected = applied
 	settings.LastError = ""
 	if saveSettings {
 		if err := a.writeAutoSettings(settings); err != nil {
 			return settings, err
 		}
 	}
-	a.event("info", "auto", "自动中继选择完成，选中 %d 个节点", len(selected))
+	a.event("info", "auto", "自动中继选择完成，生效 %d 个节点", len(applied))
 	return settings, nil
 }
 
@@ -1620,15 +1640,16 @@ func startYggdrasil(ctx context.Context, script string) (*exec.Cmd, error) {
 }
 
 func main() {
-	listen := flag.String("listen", ":8080", "management HTTP listen address")
+	listen := flag.String("listen", env("LISTEN_ADDR", ":"+defaultListenPort), "management HTTP listen address")
 	dataDir := flag.String("data-dir", env("DATA_DIR", "/var/lib/yggdrasil-ui"), "persistent data directory")
 	runDir := flag.String("run-dir", env("RUN_DIR", "/run/yggdrasil"), "Yggdrasil runtime directory")
 	yggDataDir := flag.String("yggdrasil-data-dir", env("YGGDRASIL_DATA_DIR", "/var/lib/yggdrasil"), "Yggdrasil persistent data directory")
 	yggScript := flag.String("yggdrasil-script", env("YGGDRASIL_SCRIPT", "/usr/local/bin/start-yggdrasil"), "Yggdrasil launcher; empty disables it")
+	jumperBinary := flag.String("jumper-binary", env("JUMPER_BINARY", "/usr/local/bin/yggdrasil-jumper"), "yggdrasil-jumper executable used for direct connection acceleration")
 	healthcheck := flag.Bool("healthcheck", false, "check the local management server")
 	flag.Parse()
 	if *healthcheck {
-		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://127.0.0.1:8080/healthz")
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + healthcheckHostPort(*listen) + "/healthz")
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -1660,25 +1681,39 @@ func main() {
 		log.Fatal(err)
 	}
 	app := &App{
-		ctx:            ctx,
-		store:          store,
-		manager:        NewManager(),
-		addressFile:    filepath.Join(*runDir, "address.txt"),
-		statusFile:     filepath.Join(*runDir, "status"),
-		configFile:     filepath.Join(*yggDataDir, "yggdrasil.conf"),
-		adminEndpoint:  "unix://" + filepath.Join(*runDir, "admin.sock"),
-		autoConfigFile: filepath.Join(*dataDir, "peer-auto.json"),
-		peerFile:       filepath.Join(*dataDir, "peer-candidates.json"),
-		metrics:        metrics,
-		events:         events,
-		node:           NewNodeCollector("unix://" + filepath.Join(*runDir, "admin.sock")),
+		ctx:                ctx,
+		store:              store,
+		manager:            NewManager(),
+		jumper:             NewJumperManager(*jumperBinary, filepath.Join(*dataDir, "jumper.conf")),
+		jumperSettingsFile: filepath.Join(*dataDir, "jumper.json"),
+		netdev:             NewNetCollector(netDevPath),
+		discovery:          NewDiscovery(defaultDiscoverySettings()),
+		discoveryFile:      filepath.Join(*dataDir, "discovery.json"),
+		addressFile:        filepath.Join(*runDir, "address.txt"),
+		statusFile:         filepath.Join(*runDir, "status"),
+		configFile:         filepath.Join(*yggDataDir, "yggdrasil.conf"),
+		adminEndpoint:      "unix://" + filepath.Join(*runDir, "admin.sock"),
+		autoConfigFile:     filepath.Join(*dataDir, "peer-auto.json"),
+		peerFile:           filepath.Join(*dataDir, "peer-candidates.json"),
+		metrics:            metrics,
+		events:             events,
+		node:               NewNodeCollector("unix://" + filepath.Join(*runDir, "admin.sock")),
 	}
 	app.node.SetOnError(func(message string) {
 		app.event("warn", "node", "节点信息读取失败：%s", message)
 	})
-	sampler := &MetricsSampler{store: metrics, rules: app.manager.MetricsSnapshot, node: app.node.NodeCumulative}
+	if discoverySettings, err := app.readDiscoverySettings(); err == nil {
+		app.discovery.ApplySettings(discoverySettings)
+	} else {
+		log.Printf("read discovery settings: %v", err)
+	}
+	app.jumper.SetEventSink(app.event)
+	app.startJumperFromSettings()
+	sampler := &MetricsSampler{store: metrics, rules: app.metricsSnapshot, node: app.node.NodeCumulative}
 	go sampler.Run(ctx)
 	go watchNode(ctx, app)
+	go app.netdev.Watch(ctx)
+	go app.watchDiscovery(ctx)
 	go watchAddress(ctx, app)
 	if settings, err := app.readAutoSettings(); err == nil {
 		app.restartAutoPeers(settings)
@@ -1689,6 +1724,7 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		app.manager.StopAll()
+		app.jumper.Stop()
 		app.metrics.Close()
 		app.events.Close()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1702,6 +1738,28 @@ func main() {
 	if cmd != nil {
 		_ = cmd.Wait()
 	}
+}
+
+// defaultListenPort avoids 8080, which other apps on a LazyCat host (sharing
+// the host network namespace) commonly occupy. The LPK manifest upstream must
+// use the same port.
+const defaultListenPort = "38080"
+
+// defaultListenPortNumber is the numeric form used by discovery lobby URLs.
+const defaultListenPortNumber = 38080
+
+// healthcheckHostPort turns a listen address into a locally dialable one, so
+// the healthcheck keeps working when the management port changes.
+func healthcheckHostPort(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return net.JoinHostPort("127.0.0.1", defaultListenPort)
+	}
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func env(key, fallback string) string {

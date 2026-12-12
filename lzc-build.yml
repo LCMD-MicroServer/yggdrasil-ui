@@ -1,12 +1,10 @@
+# LPK v2 收录要求：不使用 images/embed，镜像必须由外部仓库提供。
+# 构建并发布镜像后，把 lzc-manifest.yml 中的 image 指向同一 tag。
 manifest: ./lzc-manifest.yml
 pkgout: ./dist-lpk
 icon: ./icon.png
 
-images:
-  publisher:
-    dockerfile: ./Dockerfile
-    context: ./
-
+# 需要 package.yml 中的 compose.override 权限。
 compose_override:
   services:
     publisher:

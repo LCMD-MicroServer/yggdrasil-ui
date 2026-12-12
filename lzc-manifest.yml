@@ -5,10 +5,10 @@ application:
     - /
   upstreams:
     - location: /
-      backend: http://host.lzcapp:8080/
+      backend: http://host.lzcapp:38080/
 services:
   publisher:
-    image: embed:publisher
+    image: docker.io/erfu81856/yggdrasil-ui:0.3.0
     binds:
       - /lzcapp/var/yggdrasil-ui:/var/lib/yggdrasil-ui
       - /lzcapp/var/yggdrasil:/var/lib/yggdrasil

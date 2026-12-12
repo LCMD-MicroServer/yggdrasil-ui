@@ -7,6 +7,12 @@ let peerCandidates = [];
 let measuringPeers = false;
 let monitorRange = 'day';
 let monitorTimer = null;
+let jumperState = null;
+let jumperTimer = null;
+let netdev = null;
+let netdevShowAll = false;
+let discoveryState = null;
+let discoveryTimer = null;
 let lastMonitorAt = 0;
 let ruleDetails = new Map();
 let autoSettings = null;
@@ -217,9 +223,16 @@ function renderRules() {
     body.appendChild(detailRow);
     if (entry.expanded) loadRuleDetail(rule);
   }
+  renderTotals();
+}
+
+// 顶部汇总统计所有发布规则的转发流量。
+function renderTotals() {
   $('#running-count').textContent = rules.filter(rule => rule.running).length;
   $('#connection-count').textContent = rules.reduce((sum, rule) => sum + rule.connections, 0);
-  $('#traffic-count').textContent = formatBytes(rules.reduce((sum, rule) => sum + rule.bytes_in + rule.bytes_out, 0));
+  $('#traffic-count').textContent = formatBytes(
+    rules.reduce((sum, rule) => sum + rule.bytes_in + rule.bytes_out, 0),
+  );
 }
 
 function toggleRuleDetail(rule) {
@@ -376,9 +389,252 @@ function drawChart(container, opts) {
   container.appendChild(meta);
 }
 
+// copyText 优先用剪贴板 API，非安全上下文回退到临时 textarea。
+async function copyText(text, button, label = '已复制') {
+  const original = button ? button.textContent : '';
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    if (button) {
+      button.textContent = label;
+      setTimeout(() => { button.textContent = original; }, 1600);
+    }
+  } catch (error) {
+    alert(`复制失败：${error.message}`);
+  }
+}
+
+// ── 直连加速（内置 yggdrasil-jumper）──────────────────────────
+async function loadJumper(fillForm = false) {
+  try {
+    jumperState = await request('/api/jumper');
+    renderJumper(fillForm);
+  } catch (error) {
+    const state = $('#jumper-state');
+    if (state) state.textContent = `读取失败：${error.message}`;
+  }
+}
+
+function jumperStateText(status, settings) {
+  if (!status.available) return { text: '不可用', cls: 'missing' };
+  if (status.running) return { text: status.direct_peers > 0 ? `运行中 · ${status.direct_peers} 条直连` : '运行中', cls: 'running' };
+  if (status.suspended) return { text: '已暂停重试', cls: 'missing' };
+  return { text: (settings && settings.enabled) ? '已启用，未运行' : '未启用', cls: '' };
+}
+
+function renderJumper(fillForm = false) {
+  if (!jumperState) return;
+  const settings = jumperState.settings || {};
+  const status = jumperState.status || {};
+
+  const stateEl = $('#jumper-state');
+  if (stateEl) {
+    const state = jumperStateText(status, settings);
+    stateEl.innerHTML = `<span class="badge ${state.cls}">${state.text}</span>`;
+  }
+
+  const kv = $('#jumper-status-kv');
+  if (kv) {
+    const binary = status.available
+      ? `${escapeHTML(status.version || '已就绪')} · <code class="endpoint">${escapeHTML(status.binary || '')}</code>`
+      : `<span class="error-text">${escapeHTML(status.binary || '')} 不可用</span>`;
+    const rows = [
+      ['二进制', binary],
+      ['进程', status.running ? `PID ${status.pid} · 已运行 ${formatDuration(status.uptime_seconds || 0)}` : '未运行'],
+      ['Yggdrasil 网内端口', String(settings.listen_port ?? '—')],
+      ['已建立直连', `${status.bridges || 0} 次`],
+      ['打洞失败', `${status.bridge_failures || 0} 次`],
+      ['当前直连 Peering', `${status.direct_peers || 0} 条`],
+      ['重启次数', String(status.restarts || 0)],
+      ['最近退出', status.last_exit ? escapeHTML(status.last_exit) : '—'],
+      ['配置文件', `<code class="endpoint">${escapeHTML(status.config_path || '')}</code>`],
+    ];
+    if (status.last_error) rows.push(['最近错误', `<span class="error-text">${escapeHTML(status.last_error)}</span>`]);
+    kv.innerHTML = rows
+      .map(([label, value]) => `<div class="kv"><span class="kv-label">${label}</span><span>${value}</span></div>`)
+      .join('');
+  }
+
+  const config = $('#jumper-config');
+  if (config) config.textContent = jumperState.config || '（空）';
+
+  const log = $('#jumper-log');
+  if (log) {
+    const lines = status.logs || [];
+    log.textContent = lines.length ? lines.join('\n') : '（暂无日志）';
+    log.scrollTop = log.scrollHeight;
+  }
+
+  if (fillForm) fillJumperForm(settings);
+
+  const start = $('#jumper-start');
+  const stop = $('#jumper-stop');
+  const toggle = $('#jumper-enabled');
+  const save = $('#jumper-save');
+  if (start) start.disabled = !status.available;
+  if (stop) stop.disabled = !status.running;
+  if (toggle) toggle.disabled = !status.available;
+  if (save) save.disabled = !status.available;
+}
+
+function fillJumperForm(settings) {
+  const setValue = (selector, value) => { const node = $(selector); if (node) node.value = value; };
+  const setChecked = (selector, value) => { const node = $(selector); if (node) node.checked = !!value; };
+
+  setChecked('#jumper-enabled', settings.enabled);
+  setValue('#jumper-port', settings.listen_port || 4701);
+  setValue('#jumper-loglevel', settings.log_level || 'info');
+  setValue('#jumper-stun', (settings.stun_servers || []).join('\n'));
+  const protocols = settings.protocols || [];
+  document.querySelectorAll('#jumper-protocols input[type="checkbox"][value]').forEach((box) => {
+    box.checked = protocols.includes(box.value);
+  });
+  setChecked('#jumper-ipv4', settings.allow_ipv4);
+  setChecked('#jumper-ipv6', settings.allow_ipv6);
+  setChecked('#jumper-autorestart', settings.auto_restart);
+  setValue('#jumper-admin', settings.admin_listen || '');
+  setValue('#jumper-advanced', settings.advanced_toml || '');
+}
+
+function formJumper() {
+  return {
+    enabled: $('#jumper-enabled').checked,
+    listen_port: Number($('#jumper-port').value) || 4701,
+    log_level: $('#jumper-loglevel').value,
+    stun_servers: $('#jumper-stun').value.split('\n').map(line => line.trim()).filter(Boolean),
+    protocols: Array.from(document.querySelectorAll('#jumper-protocols input[type="checkbox"][value]'))
+      .filter(box => box.checked).map(box => box.value),
+    allow_ipv4: $('#jumper-ipv4').checked,
+    allow_ipv6: $('#jumper-ipv6').checked,
+    auto_restart: $('#jumper-autorestart').checked,
+    admin_listen: $('#jumper-admin').value.trim(),
+    advanced_toml: $('#jumper-advanced').value,
+  };
+}
+
+function jumperFeedback(message, ok = false) { setFeedback('#jumper-feedback', message, ok); }
+
+// ── 同类实例发现 ──────────────────────────────────────────────
+async function loadDiscovery(fillForm = false) {
+  try {
+    discoveryState = await request('/api/discovery');
+  } catch (error) {
+    discoveryState = null;
+    const summary = $('#discovery-summary');
+    if (summary) summary.textContent = `读取失败：${error.message}`;
+    return;
+  }
+  renderDiscovery(fillForm);
+}
+
+function renderDiscovery(fillForm = false) {
+  if (!discoveryState) return;
+  const settings = discoveryState.settings || {};
+  const list = discoveryState.instances || [];
+
+  const summary = $('#discovery-summary');
+  if (summary) {
+    const parts = [];
+    if (discoveryState.self_address) parts.push(`本节点 ${discoveryState.self_address}`);
+    if (discoveryState.tree_size) parts.push(`网络节点 ${discoveryState.tree_size}`);
+    parts.push(`已发现 ${list.length}`);
+    if (discoveryState.last_run) parts.push(`上次扫描 ${formatDateTime(discoveryState.last_run)}`);
+    if (discoveryState.last_error) parts.push(`错误：${discoveryState.last_error}`);
+    summary.textContent = parts.join(' · ');
+  }
+
+  if (fillForm) {
+    const setValue = (sel, v) => { const n = $(sel); if (n) n.value = v; };
+    const setChecked = (sel, v) => { const n = $(sel); if (n) n.checked = !!v; };
+    setChecked('#discovery-enabled', settings.enabled);
+    setChecked('#discovery-autoconnect', settings.auto_connect);
+    setValue('#discovery-interval', settings.interval_minutes || 5);
+    setValue('#discovery-maxnodes', settings.max_nodes_per_run || 25);
+    setValue('#discovery-lobbyport', settings.lobby_port || 38080);
+    setValue('#discovery-seeds', (settings.seeds || []).join('\n'));
+  }
+
+  const body = $('#discovery-body');
+  const empty = $('#discovery-empty');
+  if (empty) empty.hidden = list.length > 0;
+  if (body) {
+    body.innerHTML = list.map((item) => `<tr>`
+      + `<td><strong>${escapeHTML(item.name || '（未命名）')}</strong></td>`
+      + `<td><span class="endpoint">${escapeHTML(item.address)}</span></td>`
+      + `<td><span class="endpoint">${escapeHTML(item.peer_uri || '—')}</span></td>`
+      + `<td>${item.jumper ? '直连加速' : '—'}</td>`
+      + `<td><span class="badge ${item.connected ? 'running' : ''}">${item.connected ? '已直连' : '已发现'}</span></td>`
+      + `</tr>`).join('');
+  }
+}
+
+function formDiscovery() {
+  return {
+    enabled: $('#discovery-enabled').checked,
+    auto_connect: $('#discovery-autoconnect').checked,
+    interval_minutes: Number($('#discovery-interval').value) || 5,
+    max_nodes_per_run: Number($('#discovery-maxnodes').value) || 25,
+    lobby_port: Number($('#discovery-lobbyport').value) || 38080,
+    seeds: $('#discovery-seeds').value.split('\n').map(line => line.trim()).filter(Boolean),
+  };
+}
+
+async function saveJumper() {
+  jumperFeedback('正在应用…');
+  try {
+    jumperState = await request('/api/jumper', { method: 'PUT', body: JSON.stringify(formJumper()) });
+    renderJumper(true);
+    jumperFeedback('配置已应用', true);
+  } catch (error) {
+    jumperFeedback(error.message);
+  }
+}
+
+async function startJumper() {
+  jumperFeedback('正在启动…');
+  try {
+    jumperState = await request('/api/jumper/start', { method: 'POST', body: JSON.stringify(formJumper()) });
+    renderJumper(true);
+    jumperFeedback('已启动直连加速', true);
+  } catch (error) {
+    jumperFeedback(error.message);
+  }
+}
+
+async function stopJumper() {
+  jumperFeedback('正在停止…');
+  try {
+    jumperState = await request('/api/jumper/stop', { method: 'POST' });
+    renderJumper(true);
+    jumperFeedback('已停止直连加速', true);
+  } catch (error) {
+    jumperFeedback(error.message);
+  }
+}
+
+async function clearJumperLogs() {
+  try {
+    jumperState = await request('/api/jumper/logs/clear', { method: 'POST' });
+    renderJumper();
+  } catch (error) {
+    jumperFeedback(error.message);
+  }
+}
+
 function showPage(page) {
   document.querySelectorAll('.page-view').forEach(view => view.classList.toggle('active', view.id === `${page}-page`));
   document.querySelectorAll('.nav-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.page === page));
+
   if (page === 'monitor') {
     refreshMonitor(true);
     if (monitorTimer) clearInterval(monitorTimer);
@@ -386,6 +642,24 @@ function showPage(page) {
   } else if (monitorTimer) {
     clearInterval(monitorTimer);
     monitorTimer = null;
+  }
+
+  if (page === 'jumper') {
+    loadJumper(true);
+    loadDiscovery(true);
+    if (jumperTimer) clearInterval(jumperTimer);
+    jumperTimer = setInterval(() => loadJumper(false), 5000);
+    if (discoveryTimer) clearInterval(discoveryTimer);
+    discoveryTimer = setInterval(() => loadDiscovery(false), 15000);
+  } else {
+    if (jumperTimer) {
+      clearInterval(jumperTimer);
+      jumperTimer = null;
+    }
+    if (discoveryTimer) {
+      clearInterval(discoveryTimer);
+      discoveryTimer = null;
+    }
   }
 }
 
@@ -398,6 +672,7 @@ async function refreshMonitor(force = false) {
     renderNodeBand();
     renderMonitorNode();
     renderMonitorPeers();
+    await loadInterfaces();
     renderEvents();
     const keys = ['__all__', ...rules.map(r => r.id)].map(encodeURIComponent).join(',');
     const seriesResp = await request(`/api/metrics/series?window=${monitorRange}&rules=${keys}`);
@@ -406,6 +681,73 @@ async function refreshMonitor(force = false) {
   } catch (error) {
     const status = $('#network-status-text');
     if (status) status.textContent = `监控数据读取失败：${error.message}`;
+  }
+}
+
+// ── 整机网卡流量 ──────────────────────────────────────────────
+async function loadInterfaces(all = netdevShowAll) {
+  try {
+    netdev = await request(all ? '/api/interfaces?limit=0' : '/api/interfaces');
+  } catch (error) {
+    netdev = { available: false, error: error.message, interfaces: [] };
+  }
+  renderInterfaces();
+}
+
+function renderInterfaces() {
+  if (!netdev) return;
+  const all = netdev.interfaces || [];
+  const shown = netdevShowAll ? all : all.slice(0, 20);
+  const body = $('#netdev-body');
+  const empty = $('#netdev-empty');
+  const totalEl = $('#netdev-total');
+  const toggle = $('#netdev-toggle');
+
+  if (!netdev.available) {
+    if (body) body.replaceChildren();
+    if (totalEl) totalEl.innerHTML = '';
+    if (toggle) toggle.hidden = true;
+    if (empty) {
+      empty.hidden = false;
+      const span = empty.querySelector('span');
+      if (span) span.textContent = netdev.error || '整机网卡统计依赖 Linux 的 /proc/net/dev。';
+    }
+    return;
+  }
+  if (empty) empty.hidden = true;
+
+  if (totalEl) {
+    const total = netdev.total || {};
+    const rows = [
+      ['总速率（入/出）', `${formatRate(total.rx_rate_bps || 0)} / ${formatRate(total.tx_rate_bps || 0)}`],
+      ['累计（入/出）', `${formatBytes(total.rx_bytes || 0)} / ${formatBytes(total.tx_bytes || 0)}`],
+      ['接口数', `${netdev.interface_count || 0}${shown.length < all.length ? `（列表显示前 ${shown.length}）` : ''}`],
+      ['错误/丢包', String((total.rx_errors || 0) + (total.tx_errors || 0) + (total.rx_dropped || 0) + (total.tx_dropped || 0))],
+      ['采样时间', formatDateTime(netdev.updated_at)],
+    ];
+    totalEl.innerHTML = rows
+      .map(([label, value]) => `<div class="kv"><span class="kv-label">${label}</span><span>${value}</span></div>`)
+      .join('');
+  }
+
+  if (body) {
+    body.innerHTML = shown.map((iface) => {
+      const flags = [iface.loopback ? 'loopback' : '', iface.overlay ? 'yggdrasil' : ''].filter(Boolean).join(' · ');
+      const problems = (iface.rx_errors || 0) + (iface.tx_errors || 0) + (iface.rx_dropped || 0) + (iface.tx_dropped || 0);
+      return `<tr>`
+        + `<td><span class="endpoint">${escapeHTML(iface.name)}</span>${flags ? `<span class="hint">${flags}</span>` : ''}</td>`
+        + `<td><span class="badge ${iface.up ? 'running' : ''}">${iface.up ? 'UP' : 'DOWN'}</span></td>`
+        + `<td>${formatRate(iface.rx_rate_bps || 0)} / ${formatRate(iface.tx_rate_bps || 0)}</td>`
+        + `<td>${formatBytes(iface.rx_bytes || 0)} / ${formatBytes(iface.tx_bytes || 0)}</td>`
+        + `<td>${problems > 0 ? `<span class="error-text">${problems}</span>` : '0'}</td>`
+        + `</tr>`;
+    }).join('');
+  }
+
+  if (toggle) {
+    const total = netdev.interface_count || all.length;
+    toggle.hidden = total <= all.length && !netdevShowAll;
+    toggle.textContent = netdevShowAll ? '只看流量最高的' : `显示全部（${total}）`;
   }
 }
 
@@ -458,7 +800,10 @@ function renderTrafficChart(seriesResp) {
   const sel = $('#monitor-rule-select');
   if (!sel) return;
   const currentKey = sel.value || '__all__';
-  const options = [['__all__', '总流量'], ...rules.map(r => [r.id, r.name])];
+  const options = [
+    ['__all__', '总流量'],
+    ...rules.map(r => [r.id, r.name]),
+  ];
   const html = options.map(([key, label]) => `<option value="${escapeHTML(key)}">${escapeHTML(label)}</option>`).join('');
   if (sel.innerHTML !== html) {
     sel.innerHTML = html;
@@ -629,6 +974,37 @@ $('#close-dialog').onclick = () => $('#rule-dialog').close();
 $('#copy-address').onclick = async () => { if (nodeAddress) await navigator.clipboard.writeText(nodeAddress); };
 document.querySelectorAll('.nav-tab').forEach(tab => { tab.onclick = () => showPage(tab.dataset.page); });
 $('#reload-peers').onclick = async () => { peersLoaded = false; await loadPeerState(); };
+$('#jumper-refresh').onclick = () => loadJumper(true);
+$('#jumper-save').onclick = saveJumper;
+$('#jumper-start').onclick = startJumper;
+$('#jumper-stop').onclick = stopJumper;
+$('#jumper-clear-logs').onclick = clearJumperLogs;
+$('#netdev-toggle').onclick = () => { netdevShowAll = !netdevShowAll; loadInterfaces(netdevShowAll); };
+$('#discovery-save').onclick = async () => {
+  try {
+    discoveryState = await request('/api/discovery', { method: 'PUT', body: JSON.stringify(formDiscovery()) });
+    renderDiscovery(true);
+    setFeedback('#discovery-feedback', '发现设置已保存', true);
+  } catch (error) {
+    setFeedback('#discovery-feedback', error.message);
+  }
+};
+$('#discovery-scan').onclick = async () => {
+  setFeedback('#discovery-feedback', '正在扫描，最多 90 秒…');
+  try {
+    discoveryState = await request('/api/discovery/scan', { method: 'POST' });
+    renderDiscovery(true);
+    setFeedback('#discovery-feedback', `扫描完成，已发现 ${(discoveryState.instances || []).length} 个实例`, true);
+  } catch (error) {
+    setFeedback('#discovery-feedback', error.message);
+  }
+};
+$('#jumper-stun-default').onclick = () => {
+  const servers = (jumperState && jumperState.default_stun_servers) || [];
+  if (!servers.length) { jumperFeedback('默认列表不可用'); return; }
+  $('#jumper-stun').value = servers.join('\n');
+  jumperFeedback(`已填入 ${servers.length} 个实测可用的 STUN 服务器，记得点「保存并应用」`, true);
+};
 
 document.querySelectorAll('input[name="peer-mode"]').forEach((radio) => {
   radio.onchange = async () => {

@@ -296,3 +296,22 @@ func TestRuleAPIWithoutNetwork(t *testing.T) {
 		t.Fatalf("list response = %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHealthcheckHostPort(t *testing.T) {
+	cases := map[string]string{
+		":38080":         "127.0.0.1:38080",
+		"0.0.0.0:38080":  "127.0.0.1:38080",
+		"127.0.0.1:1234": "127.0.0.1:1234",
+		"[::]:38080":     "127.0.0.1:38080",
+		"[::1]:38080":    "[::1]:38080",
+	}
+	for listen, want := range cases {
+		if got := healthcheckHostPort(listen); got != want {
+			t.Fatalf("healthcheckHostPort(%q) = %q, want %q", listen, got, want)
+		}
+	}
+	// A malformed address must fall back to the default port rather than panic.
+	if got := healthcheckHostPort("nonsense"); got != "127.0.0.1:"+defaultListenPort {
+		t.Fatalf("fallback = %q", got)
+	}
+}

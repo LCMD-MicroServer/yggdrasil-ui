@@ -1,20 +1,23 @@
 package: cloud.lazycat.app.yggdrasil-ui
-version: 0.1.1
+version: "0.3.0"
 name: yggdrasil-ui
-description: Connect the host to Yggdrasil and publish reachable TCP services when needed.
+description: Connect the host to Yggdrasil, publish reachable TCP services, and hole-punch direct connections to cut latency.
 author: Yggdrasil UI contributors
 license: MIT
-min_os_version: 1.5.2
+homepage: https://github.com/LCMD-MicroServer/yggdrasil-ui
+min_os_version: "1.5.2"
 admin_only: true
 locales:
   zh-CN:
     name: yggdrasil-ui
-    description: 将宿主机接入 Yggdrasil，并按需发布可达的 TCP 服务。
+    description: 将宿主机接入 Yggdrasil，按需发布可达的 TCP 服务，并在节点之间打洞建立直连以降低延迟。
   en-US:
     name: yggdrasil-ui
-    description: Connect the host to Yggdrasil and publish reachable TCP services when needed.
+    description: Connect the host to Yggdrasil, publish reachable TCP services, and hole-punch direct connections to cut latency.
 permissions:
   required:
     - net.internet
     - net.lan
+    - net.host
     - net.admin
+    - compose.override

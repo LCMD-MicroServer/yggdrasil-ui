@@ -17,6 +17,7 @@
     </div>
     <nav class="topnav">
       <button type="button" class="nav-tab active" data-page="publish">发布</button>
+      <button type="button" class="nav-tab" data-page="jumper">直连加速</button>
       <button type="button" class="nav-tab" data-page="monitor">监控</button>
       <button type="button" class="nav-tab" data-page="settings">设置</button>
     </nav>
@@ -61,6 +62,120 @@
         <div class="empty" id="empty-state">
           <strong>还没有发布规则</strong>
           <span>创建一条规则，将可达的 TCP 服务发布到 Yggdrasil。</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="workspace page-view" id="jumper-page">
+      <div class="section-heading">
+        <div>
+          <h2>直连加速</h2>
+          <p>内置 yggdrasil-jumper：在已有 Yggdrasil 会话之上打洞建立互联网直连，绕开中间节点降低延迟。打洞失败不会影响原有连接。</p>
+        </div>
+        <div class="button-row">
+          <button type="button" class="secondary" id="jumper-refresh">刷新</button>
+          <button type="button" class="primary" id="jumper-save">保存并应用</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>运行状态</h3>
+          <span class="hint" id="jumper-state">读取中…</span>
+        </div>
+        <div class="kv-grid" id="jumper-status-kv"></div>
+      </div>
+
+      <div class="card">
+        <h3>配置</h3>
+        <label class="toggle"><input id="jumper-enabled" type="checkbox"><span>启用直连加速</span></label>
+        <div class="field-grid">
+          <label>Yggdrasil 网内端口（两端需一致）<input id="jumper-port" type="number" min="1" max="65535" placeholder="4701"></label>
+          <label>日志级别
+            <select id="jumper-loglevel">
+              <option value="info">info</option>
+              <option value="debug">debug</option>
+              <option value="warn">warn</option>
+              <option value="error">error</option>
+              <option value="off">off</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint">该端口用于在 Yggdrasil 覆盖网内互相探测（对端会连 <code>[对端节点地址]:该端口</code>），两端必须一致。公网侧的探测端口由内核随机分配、经 STUN 发现，并被所有对端复用。</p>
+        <label>STUN 服务器（每行一个 host:port）<textarea id="jumper-stun" class="jumper-short" rows="2" spellcheck="false"></textarea></label>
+        <div class="button-row jumper-inline"><button type="button" class="secondary" id="jumper-stun-default">填入实测可用的服务器</button><span class="hint">默认已是国内实测可用的服务器（芒果/斗鱼/B站/小米等，7–22ms）</span></div>
+        <div class="check-row" id="jumper-protocols">
+          <span class="kv-label">Peering 协议</span>
+          <label class="toggle"><input type="checkbox" value="tcp"><span>tcp</span></label>
+          <label class="toggle"><input type="checkbox" value="quic"><span>quic</span></label>
+          <label class="toggle"><input type="checkbox" value="tls"><span>tls</span></label>
+        </div>
+        <div class="check-row">
+          <span class="kv-label">地址族与行为</span>
+          <label class="toggle"><input id="jumper-ipv4" type="checkbox"><span>IPv4</span></label>
+          <label class="toggle"><input id="jumper-ipv6" type="checkbox"><span>IPv6</span></label>
+          <label class="toggle"><input id="jumper-autorestart" type="checkbox"><span>异常退出自动重启</span></label>
+        </div>
+        <label>管理 socket（留空则使用本应用的 admin socket）<input id="jumper-admin" spellcheck="false" placeholder="unix:///run/yggdrasil/admin.sock"></label>
+
+        <details class="jumper-details">
+          <summary>高级配置（TOML）</summary>
+          <p class="hint">填写后将<b>完全替换</b>上面表单生成的配置，可直接使用上游全部选项：wireguard 桥接、yggdrasil_dpi、whitelist、重试次数等。键名必须是上游支持的键，否则 jumper 会拒绝启动。</p>
+          <textarea id="jumper-advanced" rows="8" spellcheck="false" placeholder="留空 = 使用上面的表单自动生成"></textarea>
+        </details>
+        <details class="jumper-details">
+          <summary>当前生效的配置文件</summary>
+          <pre class="jumper-log" id="jumper-config"></pre>
+        </details>
+
+        <div class="form-feedback" id="jumper-feedback"></div>
+        <div class="button-row">
+          <button type="button" class="secondary" id="jumper-start">启动</button>
+          <button type="button" class="secondary" id="jumper-stop">停止</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>运行日志</h3>
+          <button type="button" class="secondary" id="jumper-clear-logs">清空</button>
+        </div>
+        <pre class="jumper-log" id="jumper-log">（暂无日志）</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>同类实例发现</h3>
+          <span class="hint" id="discovery-summary">读取中…</span>
+        </div>
+        <p class="hint">通过 yggdrasil 自带的 <code>gettree</code> + <code>getnodeinfo</code> 找出同样运行本应用的节点。本应用会自动在 NodeInfo 里声明 <code>yggdrasil-ui</code> 与可直接拨号的 peer 地址。</p>
+        <div class="check-row">
+          <label class="toggle"><input id="discovery-enabled" type="checkbox"><span>启用发现</span></label>
+          <label class="toggle"><input id="discovery-autoconnect" type="checkbox"><span>自动直连（把对方声明的 peer 地址加入中继，默认关闭）</span></label>
+        </div>
+        <div class="field-grid">
+          <label>扫描间隔（分钟）<input id="discovery-interval" type="number" min="1" max="1440" placeholder="5"></label>
+          <label>每轮最多查询节点数<input id="discovery-maxnodes" type="number" min="1" max="200" placeholder="25"></label>
+        </div>
+        <div class="field-grid">
+          <label>大厅端口（本应用管理端口，对端经 yggdrasil 访问）<input id="discovery-lobbyport" type="number" min="1" max="65535" placeholder="38080"></label>
+        </div>
+        <label>种子节点（对端的 yggdrasil 地址，每行一个）<textarea id="discovery-seeds" class="jumper-short" rows="2" spellcheck="false" placeholder="填一个就能互相转告，把整个网络里的实例都发现出来"></textarea></label>
+        <p class="hint">tree 视图是局部的，两个实例未必互相看得见；配置一个种子地址后，双方会通过 <code>/api/discovery/lobby</code> 交换已知实例，从而把发现范围扩散到整个 yggdrasil 网络。</p>
+        <div class="button-row">
+          <button type="button" class="secondary" id="discovery-scan">立即扫描</button>
+          <button type="button" class="primary" id="discovery-save">保存设置</button>
+        </div>
+        <div class="form-feedback" id="discovery-feedback"></div>
+        <div class="peer-table-wrap">
+          <table>
+            <thead><tr><th>名称</th><th>yggdrasil 地址</th><th>Peering 地址</th><th>功能</th><th>状态</th></tr></thead>
+            <tbody id="discovery-body"></tbody>
+          </table>
+          <div class="empty" id="discovery-empty" hidden>
+            <strong>还没有发现同类实例</strong>
+            <span>需要双方都在线，且对方节点出现在本节点的 tree 视图里。</span>
+          </div>
         </div>
       </div>
     </section>
@@ -119,6 +234,25 @@
               <span>节点尚未与任何 Peer 建立连接。</span>
             </div>
           </div>
+        </div>
+
+        <div class="card peer-card">
+          <div class="card-head">
+            <h3>网卡流量（整机）</h3>
+            <button class="secondary" id="netdev-toggle">显示全部</button>
+          </div>
+          <div class="kv-grid" id="netdev-total"></div>
+          <div class="peer-table-wrap">
+            <table>
+              <thead><tr><th>接口</th><th>状态</th><th>实时（入/出）</th><th>累计（入/出）</th><th>错误/丢包</th></tr></thead>
+              <tbody id="netdev-body"></tbody>
+            </table>
+            <div class="empty" id="netdev-empty" hidden>
+              <strong>读取不到网卡统计</strong>
+              <span>整机网卡统计依赖 Linux 的 /proc/net/dev。</span>
+            </div>
+          </div>
+          <p class="hint">读内核计数器（<code>/proc/net/dev</code>），不抓包、不占带宽。host network 部署时这就是<b>宿主机所有网卡</b>；容器隔离模式下只统计容器内的网卡。</p>
         </div>
 
         <div class="card events-card">

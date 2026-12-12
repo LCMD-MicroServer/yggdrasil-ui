@@ -2,7 +2,7 @@ services:
   publisher:
     build: .
     network_mode: host
-    command: ["--listen=127.0.0.1:8080"]
+    command: ["--listen=127.0.0.1:38080"]
     privileged: true
     cap_add:
       - NET_ADMIN

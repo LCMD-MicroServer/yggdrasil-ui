@@ -486,3 +486,32 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--g
   .event { grid-template-columns: 84px 56px 1fr; gap: 8px; }
   .kv-grid { grid-template-columns: 1fr; }
 }
+
+/* ── 直连加速 ───────────────────────────────────────────────── */
+.badge.missing { color: var(--danger); }
+.badge.missing::before { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.check-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 12px; }
+.check-row .kv-label { min-width: 96px; }
+.jumper-short { min-height: 62px; }
+.jumper-details { margin: 4px 0 14px; }
+.jumper-details summary { cursor: pointer; font-size: 13px; font-weight: 650; color: var(--text-2); }
+.jumper-details[open] summary { margin-bottom: 8px; }
+.jumper-details .hint { margin: 0 0 6px; }
+.jumper-details textarea { margin-top: 4px; }
+.jumper-log {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 280px;
+  overflow: auto;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.jumper-inline { align-items: center; gap: 10px; margin: 6px 0 12px; }
+.jumper-inline .hint { flex: 1 1 auto; min-width: 200px; }
